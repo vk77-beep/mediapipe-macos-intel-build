@@ -8,7 +8,7 @@ permissions:
   contents: read
 concurrency:
   group: public-mediapipe-intel
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
   build:
     if: ${{ github.event.repository.private == false && github.run_attempt == 1 }}
@@ -134,7 +134,7 @@ jobs:
           # SQLite archives on desktop Intel; no macOS x86_64 archive is shipped.
           # Exclude only SemanticRetriever, retaining UniversalEmbedder and all vision APIs.
           p=Path("mediapipe/tasks/c/BUILD")
-          s=one(p.read_text(),'           MEDIAPIPE_TASKS_C_RETRIEVAL_DEPS +\n','           ["//mediapipe/tasks/c/retrieval/universal_embedder:universal_embedder_lib"] +\n')
+          s=one(p.read_text(),"           MEDIAPIPE_TASKS_C_RETRIEVAL_DEPS +\n           MEDIAPIPE_TASKS_C_TEXT_DEPS +\n","           [\"//mediapipe/tasks/c/retrieval/universal_embedder:universal_embedder_lib\"] +\n           MEDIAPIPE_TASKS_C_TEXT_DEPS +\n")
           p.write_text(s)
           p=Path("mediapipe/tasks/python/retrieval/semantic_retriever.py")
           s=one(p.read_text(),'    """Creates the \x60SemanticRetriever\x60 object from options."""\n    lib = mediapipe_c_bindings.load_shared_library(_CTYPES_SIGNATURES)','    """Creates the \x60SemanticRetriever\x60 object from options."""\n    raise NotImplementedError("SemanticRetriever is unavailable in this experimental macOS Intel build: upstream native SQLite archive is missing.")')
