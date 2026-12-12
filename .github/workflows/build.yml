@@ -22,6 +22,13 @@ jobs:
         with:
           python-version: '3.12.10'
           architecture: x64
+      - name: Restore previously completed Bazel actions
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/mp-bazel-disk-cache
+          key: mp123-intel-bazel-v2-${{ github.run_id }}
+          restore-keys: |
+            mp123-intel-bazel-v2-
       - name: Compile pinned upstream sources on a native Intel Mac
         shell: bash
         run: |
@@ -123,6 +130,15 @@ jobs:
           p=Path("setup.py")
           s=one(p.read_text(),"        '--keep_going',\n","")
           p.write_text(s)
+          # The upstream monolithic Python library incorrectly pulls Android
+          # SQLite archives on desktop Intel; no macOS x86_64 archive is shipped.
+          # Exclude only SemanticRetriever, retaining UniversalEmbedder and all vision APIs.
+          p=Path("mediapipe/tasks/c/BUILD")
+          s=one(p.read_text(),'           MEDIAPIPE_TASKS_C_RETRIEVAL_DEPS +\n','           ["//mediapipe/tasks/c/retrieval/universal_embedder:universal_embedder_lib"] +\n')
+          p.write_text(s)
+          p=Path("mediapipe/tasks/python/retrieval/semantic_retriever.py")
+          s=one(p.read_text(),'    """Creates the \x60SemanticRetriever\x60 object from options."""\n    lib = mediapipe_c_bindings.load_shared_library(_CTYPES_SIGNATURES)','    """Creates the \x60SemanticRetriever\x60 object from options."""\n    raise NotImplementedError("SemanticRetriever is unavailable in this experimental macOS Intel build: upstream native SQLite archive is missing.")')
+          p.write_text(s)
           PATCH
           mkdir -p "$work/distfiles"
           # Download the pinned LiteRT-LM archive before starting the costly Bazel work.
@@ -149,11 +165,6 @@ jobs:
           mkdir -p "$work/tools"; ln -s "$(command -v bazelisk)" "$work/tools/bazel"
           export PATH="$work/tools:$PATH"
           test "$(bazel --version)" = 'bazel 7.7.0'
-          # Analyze the configured CPU dependency graph before expensive compilation.
-          bazel cquery --compilation_mode=opt --cpu=darwin_x86_64 --macos_minimum_os=14.0 --copt=-DNDEBUG --copt=-DLITERT_DISABLE_NPU --define=MEDIAPIPE_DISABLE_GPU=1 --define=OPENCV=source 'deps(//mediapipe/tasks/c:libmediapipe.dylib)' --output=label > "$GITHUB_WORKSPACE/build-logs/CPU_GRAPH.txt"
-          if grep -E '^//mediapipe/(gpu:MPPMetalHelper|objc:mediapipe_framework_ios)( |$)' "$GITHUB_WORKSPACE/build-logs/CPU_GRAPH.txt"; then
-            echo 'CPU graph still selects GPU-only targets; aborting before full compile.' >&2; exit 1
-          fi
           # Build exactly upstream OpenCV 4.10.0 using native Xcode CMake,
           # avoiding rules_foreign_cc's broken relative linker executable on Intel.
           git clone --depth 1 --branch 4.10.0 https://github.com/opencv/opencv.git "$work/opencv"
@@ -196,6 +207,18 @@ jobs:
           replace("third_party/BUILD",'":opencv_source_build": ":opencv_cmake",','":opencv_source_build": "@macos_opencv//:opencv",')
           PATCH
           git diff > "$GITHUB_WORKSPACE/build-logs/MEDIAPIPE_BUILD_PATCH.diff"
+          mkdir -p "$RUNNER_TEMP/mp-bazel-disk-cache"
+          printf '\nbuild --disk_cache=%s\nbuild --experimental_disk_cache_gc_max_size=5G\n' "$RUNNER_TEMP/mp-bazel-disk-cache" >> .bazelrc
+          # Analyze the configured CPU dependency graph before expensive compilation.
+          bazel cquery --compilation_mode=opt --cpu=darwin_x86_64 --macos_minimum_os=14.0 --copt=-DNDEBUG --copt=-DLITERT_DISABLE_NPU --define=MEDIAPIPE_DISABLE_GPU=1 --define=OPENCV=source 'deps(//mediapipe/tasks/c:libmediapipe.dylib)' --output=label > "$GITHUB_WORKSPACE/build-logs/CPU_GRAPH.txt"
+          if grep -E '^//mediapipe/(gpu:MPPMetalHelper|objc:mediapipe_framework_ios)( |$)' "$GITHUB_WORKSPACE/build-logs/CPU_GRAPH.txt"; then
+            echo 'CPU graph still selects GPU-only targets; aborting before full compile.' >&2; exit 1
+          fi
+          if grep -E 'sqlite_(memory|vector)_store|semantic_retriever_lib' "$GITHUB_WORKSPACE/build-logs/CPU_GRAPH.txt"; then
+            echo "Unsupported SQLite/SemanticRetriever dependency still present. Refusing expensive compilation." >&2; exit 1
+          fi
+          grep -q 'face_landmarker:face_landmarker_c_lib' "$GITHUB_WORKSPACE/build-logs/CPU_GRAPH.txt"
+          grep -q 'image_segmenter:image_segmenter_c_lib' "$GITHUB_WORKSPACE/build-logs/CPU_GRAPH.txt"
           python -m venv "$work/mp-build-env"
           "$work/mp-build-env/bin/python" -m pip --isolated install --only-binary=:all: setuptools wheel delocate
           export MACOSX_DEPLOYMENT_TARGET=14.0 MEDIAPIPE_DISABLE_GPU=1
@@ -241,8 +264,45 @@ jobs:
           OpenCV source: https://github.com/opencv/opencv/tree/71d3237a093b60a27601c20e9ee6c3e52154e8b1
           PFFFT dependency patch: https://github.com/google-ai-edge/mediapipe/commit/85712e38d22ec8bbac50220a6aca34dc21efe6f6
           Exact build recipe: .github/workflows/build.yml in this repository.
+          SemanticRetriever is not supported (upstream provides no macOS Intel SQLite archives). All other upstream task dependencies remain enabled.
           No proprietary application source is required or included.
           README
+      - name: Preserve completed Bazel actions on compile failure
+        id: cache_size
+        if: always() && !cancelled()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/mp-bazel-disk-cache"
+          if [ ! -d "$root" ]; then exit 0; fi
+          used="$(gh api "repos/$GITHUB_REPOSITORY/actions/cache/usage" --jq '.active_caches_size_in_bytes')"
+          export CACHE_USED="$used"
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          root=Path(os.environ["RUNNER_TEMP"])/"mp-bazel-disk-cache"
+          size=sum(p.stat().st_size for p in root.rglob("*") if p.is_file() and not p.is_symlink())
+          if 0<size<=6*1024**3 and size+int(os.environ["CACHE_USED"])<=9*1024**3:
+              with open(os.environ["GITHUB_OUTPUT"],"a") as f: f.write("save=true\n")
+          else: print("Cache skipped: storage safety limit")
+          PY
+      - name: Save incremental Bazel cache
+        if: always() && !cancelled() && steps.cache_size.outputs.save == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/mp-bazel-disk-cache
+          key: mp123-intel-bazel-v2-${{ github.run_id }}
+      - name: Preserve linked wheel before runtime testing
+        if: always() && !cancelled() && hashFiles('release/*.whl') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: mediapipe-intel-linked-wheel-UNVERIFIED
+          path: release/
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
       - name: Native wheel integrity and clean-environment import check
         shell: bash
         run: |
@@ -257,6 +317,10 @@ jobs:
           python -m venv "$work/test-env"
           "$work/test-env/bin/python" -m pip --isolated install --only-binary=:all: "$wheel"
           "$work/test-env/bin/python" -m pip check
+          mkdir -p "$work/test-models"
+          curl --fail --location --silent --show-error --max-time 90 -o "$work/test-models/face_landmarker.task" https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+          curl --fail --location --silent --show-error --max-time 90 -o "$work/test-models/selfie_segmenter.tflite" https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/1/selfie_segmenter.tflite
+          printf '%s  %s\n' '64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff' "$work/test-models/face_landmarker.task" '191ac9529ae506ee0beefa6b2c945a172dab9d07d1e802a290a4e4038226658b' "$work/test-models/selfie_segmenter.tflite" | shasum -a 256 -c -
           mv "$work/opencv-install" "$work/opencv-install-hidden"
           cd "$RUNNER_TEMP"
           env -u DYLD_LIBRARY_PATH "$work/test-env/bin/python" - <<'PY'
@@ -271,7 +335,22 @@ jobs:
           subprocess.run(["/usr/bin/lipo",str(p),"-verify_arch","x86_64"],check=True)
           ctypes.CDLL(str(p))
           assert vision.FaceLandmarker and vision.ImageSegmenter
+          lib=ctypes.CDLL(str(p))
+          for name in ("MpFaceLandmarkerCreate","MpImageSegmenterCreate"):
+              assert getattr(lib,name)
+          assert not hasattr(lib,"MpSemanticRetrieverCreate")
           print("Native MediaPipe import and dylib load PASS")
+          import os, numpy as np
+          models=Path(os.environ["RUNNER_TEMP"])/"mediapipe-intel-build"/"test-models"
+          image=mediapipe.Image(image_format=mediapipe.ImageFormat.SRGB,data=np.full((256,256,3),128,dtype=np.uint8))
+          with vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(base_options=python.BaseOptions(model_asset_path=str(models/"face_landmarker.task")))) as model:
+              result=model.detect(image)
+              assert isinstance(result.face_landmarks,list)
+          with vision.ImageSegmenter.create_from_options(vision.ImageSegmenterOptions(base_options=python.BaseOptions(model_asset_path=str(models/"selfie_segmenter.tflite")),output_category_mask=True)) as model:
+              result=model.segment(image)
+              assert result.category_mask is not None
+              assert result.category_mask.numpy_view().shape[:2]==(256,256)
+          print("FaceLandmarker and ImageSegmenter native inference PASS")
           PY
       - name: Upload candidate wheel and provenance
         uses: actions/upload-artifact@v4
