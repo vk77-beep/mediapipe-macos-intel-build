@@ -1,0 +1,291 @@
+name: Open-source MediaPipe 1.2.3 macOS Intel wheel
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-mediapipe-intel
+  cancel-in-progress: false
+jobs:
+  build:
+    if: ${{ github.event.repository.private == false && github.run_attempt == 1 }}
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+      - name: Compile pinned upstream sources on a native Intel Mac
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          python -c 'import platform,sys; assert sys.platform=="darwin" and platform.machine()=="x86_64" and sys.version_info[:2]==(3,12)'
+          mkdir -p "$GITHUB_WORKSPACE/build-logs" "$GITHUB_WORKSPACE/release"
+          work="$RUNNER_TEMP/mediapipe-intel-build"
+          mkdir -p "$work"
+          cat > "$work/prepare_upstream_intel.py" <<'PREPARE'
+          """Prepare a pristine official MediaPipe 1.2.3 checkout for an experimental Intel wheel."""
+          import argparse, ast, subprocess
+          from pathlib import Path
+          REV='1b9800ed7baddd397b888eaaaf0c841fe0358241'
+          PAIRS={
+              'setup.py': [
+                  ("__version__ = 'dev'", "__version__ = '1.2.3'"),
+                  ("['--cpu=darwin_arm64', '--ios_multi_cpus=i386,x86_64,armv7,arm64']", "['--cpu=darwin_x86_64', '--macos_minimum_os=14.0']"),
+                  ("BazelExtension('//mediapipe/tasks/c:libmediapipe.so'),", "BazelExtension('//mediapipe/tasks/c:libmediapipe.dylib'),"),
+              ],
+              'mediapipe/tasks/c/BUILD': [
+                  ('srcs = glob(["prebuilts/darwin_arm64/libmediapipe.dylib"]) or [":mediapipe_source"],', 'srcs = [":mediapipe_source"],'),
+              ],
+          }
+          def patch_text(data,pairs):
+              for old,new in pairs:
+                  if data.count(old)!=1: raise ValueError('Unexpected upstream source patch site: '+old)
+                  data=data.replace(old,new)
+              return data
+          
+          def prepare(root):
+              root=Path(root).resolve(strict=True)
+              def git(*args): return subprocess.check_output(['git','-C',str(root),*args],text=True).strip()
+              if git('rev-parse','HEAD')!=REV or git('status','--porcelain','--untracked-files=all'):
+                  raise ValueError('Require pristine official v1.2.3 source commit '+REV)
+              if (root/'.bazelversion').read_text().strip()!='7.7.0': raise ValueError('Unexpected Bazel version')
+              changes={}
+              for rel,pairs in PAIRS.items():
+                  p=root/rel; result=patch_text(p.read_text(),pairs)
+                  if p.suffix=='.py': ast.parse(result)
+                  changes[p]=result
+              for p,result in changes.items(): p.write_text(result)
+              print('Intel source preparation only. Native compile, wheel tags, dylib linkage, AI output and performance NOT verified.')
+          if __name__=='__main__':
+              p=argparse.ArgumentParser(description=__doc__);p.add_argument('source');prepare(p.parse_args().source)
+          PREPARE
+          cat > "$work/backport_pffft.py" <<'PFFFT'
+          """Backport only the upstream MediaPipe PFFFT dependency fix.
+          Source: https://github.com/google-ai-edge/mediapipe/commit/85712e38d22ec8bbac50220a6aca34dc21efe6f6
+          Original MediaPipe v1.2.3 source; no downstream application runtime edits.
+          """
+          from pathlib import Path
+          import sys
+          OLD_WORKSPACE = "http_archive(\n    name = \"pffft\",\n    build_file = \"@//third_party:pffft.BUILD\",\n    strip_prefix = \"jpommier-pffft-7c3b5a7dc510\",\n    urls = [\"https://bitbucket.org/jpommier/pffft/get/7c3b5a7dc510.zip\"],\n)"
+          NEW_WORKSPACE = "http_archive(\n    name = \"pffft\",\n    build_file = \"@//third_party:pffft.BUILD\",\n    sha256 = \"e7e95e930fcaaeeef3c70d23f4d280fcbdd3767c7a2fdb6a7c8ef27157d13ae9\",\n    strip_prefix = \"pffft-1.3.2\",\n    urls = [\"https://github.com/marton78/pffft/archive/refs/tags/v1.3.2.tar.gz\"],\n)"
+          OLD_BUILD = "package(default_visibility = [\"//visibility:public\"])\n\nlicenses([\"notice\"])  # FFTPACKv5 License.\n\nexports_files([\"LICENSE\"])\n\nconfig_setting(\n    name = \"android-armv7\",\n    constraint_values = [\n        \"@platforms//os:android\",\n        \"@platforms//cpu:armv7\",\n    ],\n)\n\ncc_library(\n    name = \"pffft_hdr\",\n    hdrs = [\"pffft.h\"],\n    include_prefix = \"pffft\",\n)\n\ncc_library(\n    name = \"pffft\",\n    srcs = [\"pffft.c\"],\n    hdrs = [\"pffft.h\"],\n    copts = select({\n        \"@bazel_tools//src/conditions:windows\": [\n            \"/D_USE_MATH_DEFINES\",\n            \"/W0\",\n        ],\n        # pffft uses Neon. With NDK 28 and probably onward, we need to\n        # pass the flags below to enable Neon on ARM v7.\n        \":android-armv7\": [\n            \"-mfpu=neon\",\n            \"-mfloat-abi=softfp\",\n        ],\n        \"//conditions:default\": [],\n    }),\n    visibility = [\"//visibility:public\"],\n    deps = [\":pffft_hdr\"],\n)\n"
+          NEW_BUILD = "load(\"@rules_cc//cc:defs.bzl\", \"cc_library\")\n\npackage(default_visibility = [\"//visibility:public\"])\n\nlicenses([\"notice\"])  # FFTPACKv5 License.\n\nexports_files([\"LICENSE.txt\"])\n\nconfig_setting(\n    name = \"android-armv7\",\n    constraint_values = [\n        \"@platforms//os:android\",\n        \"@platforms//cpu:armv7\",\n    ],\n)\n\ncc_library(\n    name = \"pffft\",\n    srcs = [\n        \"src/pffft.c\",\n        \"src/pffft_common.c\",\n        \"src/pffft_priv_impl.h\",\n        \"src/sse2neon.h\",\n    ] + glob([\n        \"src/simd/*.h\",\n    ]),\n    hdrs = [\"include/pffft/pffft.h\"],\n    copts = select({\n        \"@bazel_tools//src/conditions:windows\": [\n            \"/D_USE_MATH_DEFINES\",\n            \"/W0\",\n        ],\n        # pffft uses Neon. With NDK 28 and probably onward, we need to\n        # pass the flags below to enable Neon on ARM v7.\n        \":android-armv7\": [\n            \"-mfpu=neon\",\n            \"-mfloat-abi=softfp\",\n        ],\n        \"//conditions:default\": [],\n    }),\n    defines = [\"PFFFT_STATIC_DEFINE\"],\n    includes = [\n        \"include\",\n        \"include/pffft\",\n    ],\n    visibility = [\"//visibility:public\"],\n)\n"
+          
+          def apply(root):
+              root=Path(root).resolve(strict=True)
+              workspace=root/'WORKSPACE'
+              build=root/'third_party/pffft.BUILD'
+              old=workspace.read_text()
+              if old.count(OLD_WORKSPACE)!=1 or build.read_text()!=OLD_BUILD:
+                  raise ValueError('Unexpected PFFFT source; refusing to patch')
+              updated=old.replace(OLD_WORKSPACE,NEW_WORKSPACE,1)
+              if 'bitbucket.org/jpommier/pffft' in updated:
+                  raise ValueError('Legacy PFFFT URL remains')
+              workspace.write_text(updated)
+              build.write_text(NEW_BUILD)
+              print('Applied exact upstream PFFFT dependency fix 85712e38d22ec8bbac50220a6aca34dc21efe6f6')
+          if __name__=='__main__':
+              apply(sys.argv[1])
+          PFFFT
+          git clone --depth 1 --branch v1.2.3 https://github.com/google-ai-edge/mediapipe.git "$work/mediapipe"
+          python "$work/prepare_upstream_intel.py" "$work/mediapipe"
+          python "$work/backport_pffft.py" "$work/mediapipe"
+          cd "$work/mediapipe"
+          # CPU-only Apple build: exclude Metal-only dependencies, not CPU calculators.
+          python - <<'PATCH'
+          from pathlib import Path
+          def one(s,old,new):
+              if s.count(old)!=1: raise SystemExit("Unexpected upstream patch site: "+old)
+              return s.replace(old,new,1)
+          p=Path("mediapipe/calculators/tensor/BUILD")
+          s=p.read_text()
+          for dep in ("//mediapipe/gpu:MPPMetalHelper",":tensor_converter_metal"):
+              old='        "//mediapipe:apple": [\n            "'+dep+'",'
+              new='        ":platform_apple_with_gpu": [\n            "'+dep+'",'
+              if dep.endswith("MPPMetalHelper"):
+                  # Two independent LiteRT rules; the other sites are guarded by callers.
+                  a=old+'\n        ],'
+                  s=one(s,a,new+'\n        ],')
+                  a=old+'\n            "@litert//tflite/delegates/gpu/common:shape",'
+                  s=one(s,a,new+'\n            "@litert//tflite/delegates/gpu/common:shape",')
+              else:
+                  s=one(s,old,new)
+          p.write_text(s)
+          p=Path("setup.py")
+          s=one(p.read_text(),"        '--keep_going',\n","")
+          p.write_text(s)
+          PATCH
+          mkdir -p "$work/distfiles"
+          # Download the pinned LiteRT-LM archive before starting the costly Bazel work.
+          lm_rev=903455d18d7705e9d35c59198cb67b7d50172860
+          lm_sha=1930e77088bcc688720cf93c32552b9f349fe774200f4ddf5c8f793eedfaf86b
+          lm_file="$work/distfiles/$lm_rev.tar.gz"
+          lm_ok=0
+          for url in "https://codeload.github.com/google-ai-edge/LiteRT-LM/tar.gz/$lm_rev" "https://github.com/google-ai-edge/LiteRT-LM/archive/$lm_rev.tar.gz"; do
+            rm -f "$lm_file.part"
+            if curl --fail --location --silent --show-error --connect-timeout 15 --max-time 180 --retry 1 --retry-max-time 60 --output "$lm_file.part" "$url" &&
+               printf '%s  %s\n' "$lm_sha" "$lm_file.part" | shasum -a 256 -c -; then
+              mv "$lm_file.part" "$lm_file"
+              lm_ok=1
+              break
+            fi
+          done
+          test "$lm_ok" = 1 || { echo 'Pinned LiteRT-LM archive unavailable or hash mismatch; no Bazel compile started.' >&2; exit 1; }
+          curl --fail --location --silent --show-error --connect-timeout 15 --max-time 120 --output "$work/distfiles/v1.3.2.tar.gz" https://github.com/marton78/pffft/archive/refs/tags/v1.3.2.tar.gz
+          printf '%s  %s\n' 'e7e95e930fcaaeeef3c70d23f4d280fcbdd3767c7a2fdb6a7c8ef27157d13ae9' "$work/distfiles/v1.3.2.tar.gz" | shasum -a 256 -c -
+          printf '\nbuild --distdir=%s\n' "$work/distfiles" >> .bazelrc
+          git rev-parse HEAD > "$GITHUB_WORKSPACE/build-logs/MEDIAPIPE_COMMIT.txt"
+          git diff > "$GITHUB_WORKSPACE/build-logs/MEDIAPIPE_BUILD_PATCH.diff"
+          command -v bazelisk
+          mkdir -p "$work/tools"; ln -s "$(command -v bazelisk)" "$work/tools/bazel"
+          export PATH="$work/tools:$PATH"
+          test "$(bazel --version)" = 'bazel 7.7.0'
+          # Analyze the configured CPU dependency graph before expensive compilation.
+          bazel cquery --compilation_mode=opt --cpu=darwin_x86_64 --macos_minimum_os=14.0 --copt=-DNDEBUG --copt=-DLITERT_DISABLE_NPU --define=MEDIAPIPE_DISABLE_GPU=1 --define=OPENCV=source 'deps(//mediapipe/tasks/c:libmediapipe.dylib)' --output=label > "$GITHUB_WORKSPACE/build-logs/CPU_GRAPH.txt"
+          if grep -E '^//mediapipe/(gpu:MPPMetalHelper|objc:mediapipe_framework_ios)( |$)' "$GITHUB_WORKSPACE/build-logs/CPU_GRAPH.txt"; then
+            echo 'CPU graph still selects GPU-only targets; aborting before full compile.' >&2; exit 1
+          fi
+          # Build exactly upstream OpenCV 4.10.0 using native Xcode CMake,
+          # avoiding rules_foreign_cc's broken relative linker executable on Intel.
+          git clone --depth 1 --branch 4.10.0 https://github.com/opencv/opencv.git "$work/opencv"
+          test "$(git -C "$work/opencv" rev-parse HEAD)" = 71d3237a093b60a27601c20e9ee6c3e52154e8b1
+          ocv="$work/opencv-install"
+          # Use a compatible, pinned CMake 3 release for OpenCV 4.10.0.
+          python -m venv "$work/cmake-env"
+          "$work/cmake-env/bin/python" -m pip --isolated install --only-binary=:all: --disable-pip-version-check cmake==3.31.6
+          cmake_bin="$work/cmake-env/bin/cmake"
+          "$cmake_bin" --version | grep -Fx "cmake version 3.31.6"
+          export MACOSX_DEPLOYMENT_TARGET=14.0
+          "$cmake_bin" -S "$work/opencv" -B "$work/opencv-build" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+            -DCMAKE_INSTALL_PREFIX="$ocv" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_NAME_DIR="$ocv/lib" \
+            -DBUILD_LIST=calib3d,core,features2d,highgui,imgcodecs,imgproc,video,videoio \
+            -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_opencv_python=OFF \
+            -DBUILD_SHARED_LIBS=ON -DWITH_ITT=OFF -DWITH_JASPER=OFF -DWITH_JPEG=ON -DWITH_PNG=ON \
+            -DWITH_TIFF=ON -DWITH_OPENCL=OFF -DWITH_WEBP=OFF -DCV_ENABLE_INTRINSICS=ON -DWITH_EIGEN=ON \
+            -DWITH_PTHREADS=ON -DWITH_PTHREADS_PF=ON -DENABLE_CCACHE=OFF \
+            -DOPENCV_SKIP_PYTHON_LOADER=ON -DOPENCV_GENERATE_PKGCONFIG=OFF
+          "$cmake_bin" --build "$work/opencv-build" --parallel 4
+          "$cmake_bin" --install "$work/opencv-build"
+          for lib in core calib3d features2d highgui imgcodecs imgproc video videoio; do
+            /usr/bin/lipo "$ocv/lib/libopencv_$lib.dylib" -verify_arch x86_64
+          done
+          printf '#include <opencv2/core.hpp>\n#include <opencv2/imgproc.hpp>\nint main(){cv::Mat a(8,8,CV_8UC3,cv::Scalar(1,2,3)),b;cv::resize(a,b,cv::Size(4,4));return b.rows!=4;}\n' > "$work/ocv-probe.cc"
+          /usr/bin/clang++ -std=c++17 -arch x86_64 -mmacosx-version-min=14.0 -I"$ocv/include/opencv4" -L"$ocv/lib" "$work/ocv-probe.cc" -lopencv_imgproc -lopencv_core -o "$work/ocv-probe"
+          "$work/ocv-probe"
+          OCV_PREFIX="$ocv" python - <<'PATCH'
+          from pathlib import Path
+          import os
+          def replace(p,old,new):
+              p=Path(p); s=p.read_text()
+              if s.count(old)!=1: raise SystemExit("Unexpected source patch: "+str(p))
+              p.write_text(s.replace(old,new,1))
+          prefix=os.environ["OCV_PREFIX"]
+          replace("WORKSPACE",'path = "/usr/local",  # e.g. /usr/local/Cellar for HomeBrew','path = "'+prefix+'",')
+          replace("third_party/opencv_macos.BUILD",'PREFIX = "opt/opencv"','PREFIX = ""')
+          replace("third_party/BUILD",'":opencv_source_build": ":opencv_cmake",','":opencv_source_build": "@macos_opencv//:opencv",')
+          PATCH
+          git diff > "$GITHUB_WORKSPACE/build-logs/MEDIAPIPE_BUILD_PATCH.diff"
+          python -m venv "$work/mp-build-env"
+          "$work/mp-build-env/bin/python" -m pip --isolated install --only-binary=:all: setuptools wheel delocate
+          export MACOSX_DEPLOYMENT_TARGET=14.0 MEDIAPIPE_DISABLE_GPU=1
+          mkdir -p "$work/wheels"
+          "$work/mp-build-env/bin/python" setup.py bdist_wheel --plat-name macosx_14_0_x86_64 --dist-dir "$work/wheels"
+          shopt -s nullglob
+          wheels=("$work/wheels"/mediapipe-1.2.3-*.whl)
+          test "${#wheels[@]}" = 1
+          original_wheel="${wheels[0]}"
+          mkdir -p "$work/relocated-wheels"
+          DYLD_LIBRARY_PATH="$ocv/lib" "$work/mp-build-env/bin/delocate-wheel" --require-archs x86_64 -w "$work/relocated-wheels" "$original_wheel"
+          wheels=("$work/relocated-wheels"/mediapipe-1.2.3-*.whl)
+          test "${#wheels[@]}" = 1
+          wheel="${wheels[0]}"
+          "$work/mp-build-env/bin/delocate-listdeps" --all "$wheel" > "$GITHUB_WORKSPACE/build-logs/WHEEL_LINKAGE.txt"
+          wheel_sha="$(shasum -a 256 "$wheel" | awk '{print $1}')"
+          printf '%s  %s\n' "$wheel_sha" "$(basename "$wheel")" > "$GITHUB_WORKSPACE/build-logs/MEDIAPIPE_WHEEL_SHA256.txt"
+          cp "$wheel" "$GITHUB_WORKSPACE/release/"
+          cp "$GITHUB_WORKSPACE/build-logs/MEDIAPIPE_WHEEL_SHA256.txt" "$GITHUB_WORKSPACE/release/SHA256SUMS.txt"
+          cp "$GITHUB_WORKSPACE/build-logs/MEDIAPIPE_COMMIT.txt" "$GITHUB_WORKSPACE/build-logs/MEDIAPIPE_BUILD_PATCH.diff" "$GITHUB_WORKSPACE/build-logs/WHEEL_LINKAGE.txt" "$GITHUB_WORKSPACE/release/"
+          cp "$work/mediapipe/LICENSE" "$GITHUB_WORKSPACE/release/MEDIAPIPE-LICENSE.txt"
+          cp "$work/opencv/LICENSE" "$GITHUB_WORKSPACE/release/OPENCV-LICENSE.txt"
+          cp "$work/prepare_upstream_intel.py" "$work/backport_pffft.py" "$GITHUB_WORKSPACE/release/"
+          WORK="$work" BAZEL_EXTERNAL="$(bazel info output_base)/external" python - <<'PY'
+          import os, re, shutil
+          from pathlib import Path
+          dst=Path(os.environ["GITHUB_WORKSPACE"])/"release"/"notices"
+          dst.mkdir(exist_ok=True)
+          roots=[Path(os.environ["WORK"])/"opencv"/"3rdparty", Path(os.environ["BAZEL_EXTERNAL"])]
+          for i,root in enumerate(roots):
+              if not root.is_dir(): continue
+              for p in root.rglob("*"):
+                  if p.is_file() and not p.is_symlink() and re.match(r"^(LICENSE|LICENCE|COPYING|NOTICE)([._-].*)?$",p.name,re.I) and p.stat().st_size<1024**2:
+                      dest=dst/str(i)/p.relative_to(root)
+                      dest.parent.mkdir(parents=True,exist_ok=True)
+                      shutil.copyfile(p,dest)
+          PY
+          (cd "$GITHUB_WORKSPACE/release" && tar -czf THIRD_PARTY_NOTICES.tar.gz notices && rm -rf notices)
+          cat > "$GITHUB_WORKSPACE/release/README.txt" <<'README'
+          Unofficial experimental CPU-only build of upstream MediaPipe v1.2.3 for x86_64 macOS 14+.
+          Native test host: macOS 15 Intel; macOS 14 runtime compatibility not established.
+          MediaPipe source: https://github.com/google-ai-edge/mediapipe/tree/1b9800ed7baddd397b888eaaaf0c841fe0358241
+          OpenCV source: https://github.com/opencv/opencv/tree/71d3237a093b60a27601c20e9ee6c3e52154e8b1
+          PFFFT dependency patch: https://github.com/google-ai-edge/mediapipe/commit/85712e38d22ec8bbac50220a6aca34dc21efe6f6
+          Exact build recipe: .github/workflows/build.yml in this repository.
+          No proprietary application source is required or included.
+          README
+      - name: Native wheel integrity and clean-environment import check
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/mediapipe-intel-build"
+          cd "$GITHUB_WORKSPACE/release"
+          shasum -a 256 -c SHA256SUMS.txt
+          shopt -s nullglob
+          wheels=(mediapipe-1.2.3-*.whl)
+          test "${#wheels[@]}" = 1
+          wheel="$PWD/${wheels[0]}"
+          python -m venv "$work/test-env"
+          "$work/test-env/bin/python" -m pip --isolated install --only-binary=:all: "$wheel"
+          "$work/test-env/bin/python" -m pip check
+          mv "$work/opencv-install" "$work/opencv-install-hidden"
+          cd "$RUNNER_TEMP"
+          env -u DYLD_LIBRARY_PATH "$work/test-env/bin/python" - <<'PY'
+          import platform, subprocess, ctypes
+          from pathlib import Path
+          import mediapipe
+          from mediapipe.tasks import python
+          from mediapipe.tasks.python import vision
+          assert platform.machine()=="x86_64"
+          assert mediapipe.__version__=="1.2.3"
+          p=Path(mediapipe.__file__).parent/"tasks/c/libmediapipe.dylib"
+          subprocess.run(["/usr/bin/lipo",str(p),"-verify_arch","x86_64"],check=True)
+          ctypes.CDLL(str(p))
+          assert vision.FaceLandmarker and vision.ImageSegmenter
+          print("Native MediaPipe import and dylib load PASS")
+          PY
+      - name: Upload candidate wheel and provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: mediapipe-1.2.3-macos-intel-candidate
+          path: release/
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mediapipe-intel-diagnostics
+          path: build-logs/
+          retention-days: 3
+          if-no-files-found: warn
